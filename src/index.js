@@ -1,6 +1,9 @@
 import { DurableObject } from "cloudflare:workers";
 
 const MAX_PLAYERS = 10;
+const MAX_CASINO_SOCKETS = 200;
+const CASINO_ROOM_NAME = "lucys_cassino_hub";
+const CASINO_BOT_KEY = "LUCYS_CASINO_SECRET_2026_V1";
 
 // 1. Entrada do Worker: encaminha cada jogador para a sala certa
 export default {
@@ -10,7 +13,11 @@ export default {
     // Se abrir o link direto no navegador, mostra que está online
     if (request.headers.get("Upgrade") !== "websocket") {
       return new Response(
-        JSON.stringify({ status: "online", servidor: "Lucys Cloudflare WS" }),
+        JSON.stringify({
+          status: "online",
+          servidor: "Lucys Cloudflare WS",
+          modulos: ["multiplayer", "cassino_hub"],
+        }),
         {
           headers: {
             "Content-Type": "application/json",
@@ -34,7 +41,7 @@ export default {
   },
 };
 
-// 2. A Sala Multiplayer (Durable Object com WebSocket Hibernation)
+// 2. A Sala Multiplayer + Hub Privado do Cassino (WebSocket Hibernation)
 export class GameRoom extends DurableObject {
   constructor(ctx, env) {
     super(ctx, env);
@@ -48,26 +55,44 @@ export class GameRoom extends DurableObject {
   }
 
   async fetch(request) {
+    const url = new URL(request.url);
+    const roomParam = (url.searchParams.get("room") || "")
+      .toLowerCase()
+      .replace(/[^a-z0-9_-]/g, "");
+    const isCasinoHub = roomParam === CASINO_ROOM_NAME;
+
     const existing = this.ctx.getWebSockets();
     const pair = new WebSocketPair();
     const [client, server] = Object.values(pair);
 
     this.ctx.acceptWebSocket(server);
 
-    // Bloqueia se a sala já estiver lotada
-    if (existing.length >= MAX_PLAYERS) {
+    const limite = isCasinoHub ? MAX_CASINO_SOCKETS : MAX_PLAYERS;
+    if (existing.length >= limite) {
       server.send(JSON.stringify({ type: "error", reason: "sala_cheia" }));
       server.close(1008, "sala_cheia");
       return new Response(null, { status: 101, webSocket: client });
     }
 
-    // Verifica se já existe um Host na sala
-    const hasHost = existing.some((s) => s.deserializeAttachment()?.isHost);
-    const id = crypto.randomUUID().slice(0, 8);
+    const id = crypto.randomUUID().slice(0, 12);
 
-    // Salva os dados do jogador anexados à conexão (sobrevive à hibernação)
+    // Conexão isolada do Hub de Cassino (não dispara eventos de sala multiplayer)
+    if (isCasinoHub) {
+      server.serializeAttachment({
+        id,
+        isCasino: true,
+        role: "player",
+        joined: true,
+      });
+      return new Response(null, { status: 101, webSocket: client });
+    }
+
+    // Sala normal dos jogos multiplayer (Tank Battle, Derby, etc.)
+    const hasHost = existing.some((s) => s.deserializeAttachment()?.isHost);
+
     server.serializeAttachment({
       id,
+      isCasino: false,
       name: `Player_${id.slice(0, 4)}`,
       extra: {},
       isHost: !hasHost,
@@ -90,7 +115,105 @@ export class GameRoom extends DurableObject {
     const me = ws.deserializeAttachment();
     if (!me) return;
 
-    // Jogador confirmando entrada com nome/carro/cor
+    // ===== ROTEAMENTO PRIVADO DO HUB DE CASSINO =====
+    if (me.isCasino) {
+      // 1) Bot se autenticando como dona da banca
+      if (msg.type === "casino_bot_auth") {
+        if (msg.botKey !== CASINO_BOT_KEY) {
+          ws.send(JSON.stringify({ type: "casino_error", reason: "auth_failed" }));
+          ws.close(1008, "auth_failed");
+          return;
+        }
+
+        // Fecha eventual conexão antiga travada da bot
+        for (const s of this.ctx.getWebSockets()) {
+          if (s !== ws && s.deserializeAttachment()?.role === "bot") {
+            try {
+              s.close(1000, "replaced_by_new_bot");
+            } catch {}
+          }
+        }
+
+        me.role = "bot";
+        ws.serializeAttachment(me);
+        ws.send(JSON.stringify({ type: "casino_bot_ready", id: me.id }));
+        return;
+      }
+
+      // 2) Jogador pedindo saldo ou enviando aposta -> vai SOMENTE para a bot
+      if (msg.type === "casino_req") {
+        const botWs = this.ctx
+          .getWebSockets()
+          .find((s) => s.deserializeAttachment()?.role === "bot");
+
+        if (!botWs) {
+          ws.send(
+            JSON.stringify({
+              type: "casino_res",
+              reqId: msg.reqId || null,
+              data: {
+                ok: false,
+                motivo: "bot_offline",
+                mensagem: "A Lucy está reconectando ao cassino. Tente novamente em 3 segundos!",
+              },
+            })
+          );
+          return;
+        }
+
+        try {
+          botWs.send(
+            JSON.stringify({
+              type: "casino_req",
+              from: me.id,
+              reqId: msg.reqId || null,
+              action: msg.action || "",
+              token: msg.token || "",
+              segredo: msg.segredo || "",
+              aposta: msg.aposta,
+              opcao: msg.opcao,
+            })
+          );
+        } catch {
+          ws.send(
+            JSON.stringify({
+              type: "casino_res",
+              reqId: msg.reqId || null,
+              data: {
+                ok: false,
+                motivo: "bot_offline",
+                mensagem: "Falha ao falar com a bot. Tente novamente!",
+              },
+            })
+          );
+        }
+        return;
+      }
+
+      // 3) Bot devolvendo resultado -> vai SOMENTE para o jogador dono da requisição
+      if (msg.type === "casino_res" && me.role === "bot" && msg.to) {
+        const targetWs = this.ctx
+          .getWebSockets()
+          .find((s) => s.deserializeAttachment()?.id === msg.to);
+
+        if (targetWs) {
+          try {
+            targetWs.send(
+              JSON.stringify({
+                type: "casino_res",
+                reqId: msg.reqId || null,
+                data: msg.data,
+              })
+            );
+          } catch {}
+        }
+        return;
+      }
+
+      return;
+    }
+
+    // ===== SALAS MULTIPLAYER NORMAIS (TANK BATTLE / DERBY) =====
     if (msg.type === "join") {
       me.name = String(msg.name || me.name).slice(0, 16);
       me.extra = msg.extra || {};
@@ -116,7 +239,6 @@ export class GameRoom extends DurableObject {
         }
       }
 
-      // Envia boas-vindas só para quem entrou
       ws.send(
         JSON.stringify({
           type: "welcome",
@@ -127,7 +249,6 @@ export class GameRoom extends DurableObject {
         })
       );
 
-      // Avisa os outros da sala
       this.broadcast(
         {
           type: "player_joined",
@@ -143,14 +264,12 @@ export class GameRoom extends DurableObject {
       return;
     }
 
-    // Posição, ângulo, HP (pacote rápido)
     if (msg.type === "state") {
       this.states.set(me.id, msg.data);
       this.broadcast({ type: "state", id: me.id, data: msg.data }, ws);
       return;
     }
 
-    // Eventos instantâneos (tiro, batida, dano, power-up)
     if (msg.type === "event") {
       this.broadcast(
         {
@@ -164,7 +283,6 @@ export class GameRoom extends DurableObject {
       return;
     }
 
-    // Sincronia de bots/mapa enviada apenas pelo Host atual
     if (msg.type === "host_sync" && me.isHost) {
       this.broadcast({ type: "host_sync", data: msg.data }, ws);
     }
@@ -186,12 +304,11 @@ export class GameRoom extends DurableObject {
     this.closedSockets.add(ws);
 
     const me = ws.deserializeAttachment();
-    if (!me) return;
+    if (!me || me.isCasino) return;
 
     this.states.delete(me.id);
     this.broadcast({ type: "player_left", id: me.id }, ws);
 
-    // Se o Host saiu, promove automaticamente o próximo jogador da sala
     if (me.isHost) {
       const remaining = this.ctx.getWebSockets().filter((s) => s !== ws);
       if (remaining.length > 0) {
